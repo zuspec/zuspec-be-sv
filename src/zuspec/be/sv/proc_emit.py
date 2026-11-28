@@ -19,7 +19,9 @@ A block's locals (``StmtAnnAssign``, wherever they are in the body) are
 declared at the top of its ``always`` block, renamed when a field has the
 name, and assigned with blocking assignments where the body declares them:
 the initializer, else the type's default (``'0``), so each evaluation
-starts from it as the class code's automatic locals do. ``ExprCast`` to a
+starts from it as the class code's automatic locals do. ``t op= v``
+(``StmtAugAssign``) is written ``t = t op v`` (``<=`` for a register).
+``ExprCast`` to a
 ``DataType`` is ``T'(v)`` (``N'(v)`` for a vector).
 
 A field reference (``ExprRefField`` of ``self``) is the net of the field
@@ -141,6 +143,16 @@ class ProcEmitter:
                 base = t.split("[")[0].split(".")[0]
                 o = "=" if base in self.local.values() or base in self.vars.values() else op
                 out.append(f"{p}{t} {o} {self.expr(s.value)};")
+            elif isinstance(s, ir.StmtAugAssign):
+                # t op= v (t++ from zuspec-fe-sv): t = t op v
+                bop = ir.BinOp.__members__.get(s.op.name) if isinstance(s.op, ir.AugOp) \
+                    else s.op
+                if not isinstance(bop, ir.BinOp):
+                    raise ValueError(f"unsupported augmented assignment {s.op} "
+                                     f"in a process block")
+                out.extend(self.stmts([ir.StmtAssign(
+                    targets=[s.target],
+                    value=ir.ExprBin(lhs=s.target, op=bop, rhs=s.value))], op, p))
             elif isinstance(s, ir.StmtAnnAssign):
                 v = self.vars[s.target.name]
                 out.append(f"{p}{v} = {self.expr(s.value) if s.value is not None else chr(39) + '0'};")

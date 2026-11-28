@@ -105,6 +105,19 @@ def test_comb():
     assert "y = a & b;" in text
 
 
+def test_step_aug_assign():
+    """``q++``/``n ^= 1`` (``StmtAugAssign`` from zuspec-fe-sv): ``q <= q + 1``
+    on a register, ``n_v = n_v ^ 1`` on a state variable's copy."""
+    c = cnt()
+    c.proc_blocks[0].body[0].body = [ir.StmtAugAssign(
+        target=f(0), op=ir.AugOp.Add, value=ir.ExprConstant(value=1, width=8))]
+    assert "q <= q + 8'd1;" in "\n".join(proc_block_lines(c))
+    g = gen()
+    g.proc_blocks[0].body[0].body = [ir.StmtAugAssign(
+        target=f(2), op=ir.AugOp.BitXor, value=ir.ExprConstant(value=1, width=2))]
+    assert "n_v = n_v ^ 2'd1;" in [ln.strip() for ln in proc_block_lines(g)]
+
+
 def test_unresolved_clock():
     c = cnt()
     c.proc_blocks[0].clock_net = ""

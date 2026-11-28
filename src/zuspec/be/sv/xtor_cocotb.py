@@ -343,7 +343,9 @@ class XtorCocotbEmitter:
                     raise NotImplementedError("assignment to several targets")
                 out.append(f"{p}{self.expr(s.targets[0])} = {self.expr(s.value)}")
             elif isinstance(s, ir.StmtAugAssign):
-                op = _BIN.get(s.op) if isinstance(s.op, ir.BinOp) else None
+                bop = ir.BinOp.__members__.get(s.op.name) if isinstance(s.op, ir.AugOp) \
+                    else s.op
+                op = _BIN.get(bop) if isinstance(bop, ir.BinOp) else None
                 if op is None:
                     raise NotImplementedError(f"augmented assignment {s.op}")
                 out.append(f"{p}{self.expr(s.target)} {op}= {self.expr(s.value)}")
