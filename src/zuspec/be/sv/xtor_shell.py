@@ -8,7 +8,9 @@ into ready/valid ports and recorded in ``sync_xings``. Two texts:
 - the **interface** ``<name>_if(input logic clock)``: the task side of each
   crossing, one slot (depth 1) and one task per process-side method
   (``<x>_put`` for a ``fw_to_sync``, ``<x>_get`` for a ``fw_from_sync``),
-  over the core's ports;
+  over the core's ports; for a notify crossing (``fw_sync_notify``, no
+  slot and no ready), ``<x>_next``, which returns the item of the next
+  edge that has one, for the bridge to deliver to the subscribers;
 - the **shell** module ``<name>``: the core (``u_core``) and the interface
   (``u_if``), joined on the crossing ports; the shell's ports are the
   core's other ports. The interface's clock is the net the core's step
@@ -52,7 +54,7 @@ class XtorShellEmitter:
         if not self.xings:
             raise ValueError(f"'{core.name}' has no crossings of its own")
         for x in self.xings:
-            if x.depth != 1:
+            if x.depth != 1 and not self._notify(x):
                 raise NotImplementedError(
                     f"crossing '{x.path[0]}' of '{core.name}': depth {x.depth} "
                     "(the interface has depth-1 slots only)")
@@ -92,11 +94,19 @@ class XtorShellEmitter:
     def _to(x: ir.SyncXingRecord) -> bool:
         return x.direction == ir.SyncXingDir.TO_SYNC
 
+    @staticmethod
+    def _notify(x: ir.SyncXingRecord) -> bool:
+        return x.direction == ir.SyncXingDir.NOTIFY
+
     def _task(self, x: ir.SyncXingRecord) -> str:
+        if self._notify(x):
+            return f"{x.path[0]}_next"
         return f"{x.path[0]}_{'put' if self._to(x) else 'get'}"
 
     def _locals(self, x: ir.SyncXingRecord) -> List[str]:
         n = x.path[0]
+        if self._notify(x):
+            return []
         if self._to(x):
             return [f"{n}_put_t", f"{n}_took"]
         return [f"{n}_gave", f"{n}_got", f"{n}_full", f"{n}_q"] + \
@@ -114,7 +124,10 @@ class XtorShellEmitter:
         init: List[str] = []
         for x in self.xings:
             lines.append("")
-            lines.extend(self._put(x, init) if self._to(x) else self._get(x, init))
+            if self._notify(x):
+                lines.extend(self._next(x))
+            else:
+                lines.extend(self._put(x, init) if self._to(x) else self._get(x, init))
         lines.append("")
         lines.append("    initial begin")
         lines.extend(f"        {v} = 0;" for v in init)
@@ -179,6 +192,23 @@ class XtorShellEmitter:
             f"            item = {d};",
             f"            {w} <= 0;",
             "        end",
+            "    endtask",
+        ]
+
+    def _next(self, x: ir.SyncXingRecord) -> List[str]:
+        n, t, p = x.path[0], self._t(x), x.ports
+        v, d = p["valid"], p["data"]
+        return [
+            f"    // {n}: core -> subscribers (fw_sync_notify). An item at each edge",
+            f"    // where {v} is 1; nothing is kept.",
+            f"    logic {v};",
+            f"    {t} {d};",
+            "",
+            "    // next: waits for the next edge that has an item, and returns it",
+            "    // (N2: the bridge delivers it at that edge).",
+            f"    task automatic {n}_next(output {t} item);",
+            f"        do @(posedge clock); while (!{v});",
+            f"        item = {d};",
             "    endtask",
         ]
 

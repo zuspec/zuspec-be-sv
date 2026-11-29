@@ -17,7 +17,12 @@ its clock, and drives and samples the core's crossing ports:
   code (an initiator's returns at once);
 - the task code (``task_blocks``), lowered to Python: crossing calls
   become the bridge's put/get coroutines, port calls ``await`` the
-  implementation's methods.
+  implementation's methods;
+- each notify crossing ``n`` (``fw_sync_notify``): ``n_subscribe(fn)`` and
+  ``n_unsubscribe(fn)``; the bridge calls each subscriber ``fn(item)`` with
+  the item of each edge the core gives one at, after that edge, in
+  subscription order, over a copy of the list (N2, N3, N7). Delivery
+  starts when the bridge is built; it needs no ``run()``.
 
 The API is a second module, named after the API's scope (its SV package,
 ``wb_api_pkg.py``): the API as a ``typing.Protocol`` and its types as
@@ -260,7 +265,9 @@ class XtorCocotbEmitter:
         for n in self.ir.ports():
             L.append(f"        self._{n} = None")
         for n, x in self.ir.xings.items():
-            if x.direction == ir.SyncXingDir.TO_SYNC:
+            if x.direction == ir.SyncXingDir.NOTIFY:
+                L.append(f"        self._{n}_subs = []     # {n}: core -> subscribers")
+            elif x.direction == ir.SyncXingDir.TO_SYNC:
                 L += [f"        self._{n}_put_t = 0   # {n}: task side -> core",
                       f"        self._{n}_took = 0",
                       f"        self._{n}_data = {self._new(n)}"]
@@ -283,6 +290,17 @@ class XtorCocotbEmitter:
                   f'        """Gives port \'{n}\' its implementation of '
                   f'{self.ir.eps[n].api}; before run()."""',
                   f"        self._{n} = imp"]
+        for n in self.ir.notifs:
+            L += ["",
+                  f"    def {n}_subscribe(self, fn):",
+                  f'        """Calls fn(item) with each of {n}\'s items, after the edge the',
+                  '        core gives it at."""',
+                  f"        self._{n}_subs.append(fn)",
+                  "",
+                  f"    def {n}_unsubscribe(self, fn):",
+                  f'        """Stops calling fn with {n}\'s items."""',
+                  f"        if fn in self._{n}_subs:",
+                  f"            self._{n}_subs.remove(fn)"]
         for b in self.core.task_blocks:
             if b.name != "run":
                 L += [""] + self._block(b)
@@ -390,6 +408,10 @@ class XtorCocotbEmitter:
             raise ValueError(f"call '{n}.{m}': keyword arguments")
         if n in self.ir.xings:
             x = self.ir.xings[n]
+            if x.direction == ir.SyncXingDir.NOTIFY:
+                raise NotImplementedError(
+                    f"crossing '{n}': '{m}' from task code (a notify crossing's "
+                    f"subscribers are the bridge's: {n}_subscribe)")
             want = "put" if x.direction == ir.SyncXingDir.TO_SYNC else "get"
             if m != want or not blocking:
                 raise NotImplementedError(
@@ -465,6 +487,8 @@ class XtorCocotbEmitter:
              "    async def _edge(self):",
              "        await RisingEdge(self._clock)"]
         for n, x in self.ir.xings.items():
+            if x.direction == ir.SyncXingDir.NOTIFY:
+                continue
             pv, pr, pd = (x.ports[r] for r in ("valid", "ready", "data"))
             if x.direction == ir.SyncXingDir.TO_SYNC:
                 L += ["",
@@ -515,6 +539,14 @@ class XtorCocotbEmitter:
         # always blocks
         drive, sample, always = [], [], []
         for n, x in self.ir.xings.items():
+            if x.direction == ir.SyncXingDir.NOTIFY:
+                pv, pd = x.ports["valid"], x.ports["data"]
+                sample += [f'"{pv}": int(c.{pv}.value)', f'"{pd}": int(c.{pd}.value)']
+                always += [f'            if self._at("{pv}"):',
+                           f'                item = {self._unpack(n, _at(pd))}',
+                           f"                for fn in list(self._{n}_subs):",
+                           "                    fn(item)"]
+                continue
             pv, pr, pd = (x.ports[r] for r in ("valid", "ready", "data"))
             if x.direction == ir.SyncXingDir.TO_SYNC:
                 drive += [f"            c.{pv}.value = self._{n}_valid()",
@@ -551,6 +583,10 @@ class XtorCocotbEmitter:
         for n in self.ir.ports():
             L.append(f"        self._{n} = None")
         for n, x in self.ir.xings.items():
+            if x.direction == ir.SyncXingDir.NOTIFY:
+                L += [f"        self._{n}_subs = []          # {n}: core -> subscribers",
+                      f"        start_soon(self._{n}_deliver())"]
+                continue
             pv, pr, pd = (x.ports[r] for r in ("valid", "ready", "data"))
             if x.direction == ir.SyncXingDir.TO_SYNC:
                 L += [f"        self._{n}_lock = Lock()      # {n}: task side -> core",
@@ -578,6 +614,24 @@ class XtorCocotbEmitter:
         L = ["",
              "    # -- the crossings' task side (X3-X8): wakes only for transfers --"]
         for n, x in self.ir.xings.items():
+            if x.direction == ir.SyncXingDir.NOTIFY:
+                pv, pd = x.ports["valid"], x.ports["data"]
+                L += ["",
+                      f"    # {n}: core -> subscribers (notify). valid settled high before",
+                      "    # an edge means that edge gives an item; it goes to the",
+                      "    # subscribers after the edge (N2, N3, N7).",
+                      f"    async def _{n}_deliver(self):",
+                      "        c = self._core",
+                      "        while True:",
+                      "            await ReadOnly()",
+                      f"            if not c.{pv}.value:",
+                      f"                await RisingEdge(c.{pv})",
+                      "                continue",
+                      f"            item = {self._unpack(n, f'int(c.{pd}.value)')}",
+                      "            await RisingEdge(self._clock)",
+                      f"            for fn in list(self._{n}_subs):",
+                      "                fn(item)"]
+                continue
             pv, pr, pd = (x.ports[r] for r in ("valid", "ready", "data"))
             if x.direction == ir.SyncXingDir.TO_SYNC:
                 L += ["",

@@ -124,3 +124,53 @@ def test_refuses():
         XtorBridgeEmitter(core, "b", "i", tm)
     with pytest.raises(ValueError, match="flavor 'uvm'"):
         XtorBridgeEmitter(*_ir()[:1], "b", "i", _ir()[1], flavor="uvm")
+
+
+def _notify_ir():
+    """xt_core as _ir's, with a notify crossing ``seen`` (no ready port)."""
+    core, tm = _ir()
+    core.sync_xings.append(ir.SyncXingRecord(
+        path=["seen"], direction=ir.SyncXingDir.NOTIFY, element_type=U8, depth=1,
+        ports={"valid": "seen_valid", "data": "seen_data"}))
+    return core, tm
+
+
+def test_notify():
+    # fw-hdl sync-fn-crossing.md: the bridge holds the subscribers, typed
+    # as the class model's item; run() forks the delivery from vif.seen_next.
+    core, tm = _notify_ir()
+    t = XtorBridgeEmitter(core, "xt_bridge", "xt_if", tm).class_text()
+    assert "implements my_pkg::put_if, fw_run_if;" in t, t
+    assert "function void seen_subscribe(fw_notify_if #(bit [7:0]) s);" in t, t
+    body = t[t.index("local task seen_deliver();"):]
+    body = body[:body.index("endtask")]
+    assert [l.strip() for l in body.splitlines()] == [
+        "local task seen_deliver();", "bit [7:0] item;", "forever begin",
+        "fw_notify_if #(bit [7:0]) subs[$];", "vif.seen_next(item);",
+        "subs = seen_subs;", "foreach (subs[i]) subs[i].notify(item);", "end", ""], t
+    run = t[t.index("virtual task run();"):]
+    assert [l.strip() for l in run[:run.index("endtask")].splitlines()] == [
+        "virtual task run();", "fork", "seen_deliver();", "join_none", ""], t
+
+
+def test_notify_plain():
+    # No fw-hdl: the subscriber type is the bridge's own interface class,
+    # in its own .svh, included ahead of the bridge.
+    core, tm = _notify_ir()
+    em = XtorBridgeEmitter(core, "xt_bridge", "xt_if", tm, flavor="plain")
+    assert list(em.extra_files()) == ["xt_bridge_seen_sub.svh"]
+    sub = em.extra_files()["xt_bridge_seen_sub.svh"]
+    assert "interface class xt_bridge_seen_sub;" in sub, sub
+    assert "pure virtual function void notify(input bit [7:0] t);" in sub, sub
+    p = em.package_text()
+    assert p.index('`include "xt_bridge_seen_sub.svh"') < p.index('`include "xt_bridge.svh"'), p
+    t = em.class_text()
+    assert "function void seen_subscribe(xt_bridge_seen_sub s);" in t, t
+    assert "seen_deliver();" in t[t.index("virtual task run();"):], t
+
+
+def test_notify_from_task_code():
+    core, tm = _notify_ir()
+    core.task_blocks[0].body = [_call("seen", "subscribe", "v", wait=False)]
+    with pytest.raises(NotImplementedError, match="seen_subscribe"):
+        XtorBridgeEmitter(core, "xt_bridge", "xt_if", tm).class_text()

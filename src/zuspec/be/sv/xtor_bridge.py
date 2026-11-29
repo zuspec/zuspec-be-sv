@@ -14,7 +14,16 @@ It is generated from the core's IR alone:
   signature; ``run()`` becomes the bridge's ``run()`` (``fw_run_if``);
 - its crossings (``sync_xings``): a crossing call in the task code, named
   by its path, becomes a call of the interface's task through the virtual
-  interface ``vif`` (``reqs.put(x)`` -> ``vif.reqs_put(x)``).
+  interface ``vif`` (``reqs.put(x)`` -> ``vif.reqs_put(x)``);
+- its notify crossings (``fw_sync_notify``): the function side, which the
+  core can't have. Per crossing ``n``, ``n_subscribe(s)`` and
+  ``n_unsubscribe(s)``, and a delivery loop that ``run()`` forks: it takes
+  each item from the interface's ``n_next`` at the edge the core gives it
+  and calls ``s.notify(item)`` on the subscribers, in subscription order,
+  over a copy of the list (N2, N3, N7). A subscriber is an
+  ``fw_notify_if #(T)``; in the plain flavor, which has no fw-hdl, it is
+  the generated interface class ``<name>_<n>_sub`` (its own ``.svh``,
+  ``extra_files()``).
 
 The rest of the task code is written as it is. The crossings' items are
 the interface's types (the core's types package); an API's types are the
@@ -60,6 +69,8 @@ class XtorIr:
     def __init__(self, core: ir.DataTypeComponent, type_m: Dict[str, ir.DataType]):
         self.core = core
         self.xings = {x.path[0]: x for x in core.sync_xings if len(x.path) == 1}
+        self.notifs = [n for n, x in self.xings.items()
+                       if x.direction == ir.SyncXingDir.NOTIFY]
         self.eps: Dict[str, ir.ApiEndpoint] = {}
         self.apis: Dict[str, ir.DataTypeProtocol] = {}
         for e in core.api_endpoints:
@@ -143,7 +154,7 @@ class XtorBridgeEmitter(ProcEmitter):
         self.types = types
         x = self.ir = XtorIr(core, type_m)
         self.xings, self.eps, self.apis = x.xings, x.eps, x.apis
-        self.blocks, self.imp = x.blocks, x.imp
+        self.blocks, self.imp, self.notifs = x.blocks, x.imp, x.notifs
 
     # -- names -----------------------------------------------------------------
 
@@ -192,8 +203,9 @@ class XtorBridgeEmitter(ProcEmitter):
                 f"// {self.name}: the class side of {self.comp.name}'s shell, with no "
                 "fw-hdl",
                 "// dependency (zuspec-be-sv xtor_bridge, plain flavor).",
-                f"package {self.name}_pkg;",
-                f'    `include "{self.name}.svh"',
+                f"package {self.name}_pkg;"]
+                + [f'    `include "{f}"' for f in self.extra_files()]
+                + [f'    `include "{self.name}.svh"',
                 "endpackage",
                 ""])
         return "\n".join([
@@ -208,11 +220,83 @@ class XtorBridgeEmitter(ProcEmitter):
             "endpackage",
             ""])
 
+    # -- notify crossings ----------------------------------------------------------
+
+    def _sub(self, n: str) -> str:
+        """The subscriber type of notify crossing ``n``."""
+        if self.flavor == "plain":
+            return f"{self.name}_{n}_sub"
+        return f"fw_notify_if #({self._item(n)})"
+
+    def _item(self, n: str) -> str:
+        """The item type as the class model spells it (``bit [7:0]``), so a
+        subscriber written against the class transactor's crossing fits."""
+        return _value_text(self.xings[n].element_type, self.types)
+
+    def extra_files(self) -> Dict[str, str]:
+        """The plain flavor's subscriber interface classes, one ``.svh``
+        each, by file name (the package includes them)."""
+        if self.flavor != "plain":
+            return {}
+        out: Dict[str, str] = {}
+        for n in self.notifs:
+            out[f"{self._sub(n)}.svh"] = "\n".join([
+                f"// A subscriber to {self.name}'s notify crossing '{n}': notify is",
+                "// called with each item, at the edge the core gives it.",
+                f"interface class {self._sub(n)};",
+                f"    pure virtual function void notify(input {self._item(n)} t);",
+                "endclass",
+                ""])
+        return out
+
+    def _notify_text(self) -> List[str]:
+        """Each notify crossing's subscribers, (un)subscribe and delivery."""
+        out: List[str] = []
+        for n in self.notifs:
+            t, sub = self._item(n), self._sub(n)
+            out += ["",
+                    f"    local {sub} {n}_subs[$];",
+                    "",
+                    f"    // Subscribes s to notify crossing '{n}'.",
+                    f"    function void {n}_subscribe({sub} s);",
+                    f"        {n}_subs.push_back(s);",
+                    "    endfunction",
+                    "",
+                    f"    // Unsubscribes s from notify crossing '{n}'.",
+                    f"    function void {n}_unsubscribe({sub} s);",
+                    f"        foreach ({n}_subs[i])",
+                    f"            if ({n}_subs[i] == s) begin",
+                    f"                {n}_subs.delete(i);",
+                    "                return;",
+                    "            end",
+                    "    endfunction",
+                    "",
+                    f"    // Delivers '{n}''s items, each at the edge the core gives it, to the",
+                    "    // subscribers in subscription order; a (un)subscribe in notify",
+                    "    // counts from the next item (N2, N3, N7).",
+                    f"    local task {n}_deliver();",
+                    f"        {t} item;",
+                    "        forever begin",
+                    f"            {sub} subs[$];",
+                    f"            vif.{n}_next(item);",
+                    f"            subs = {n}_subs;",
+                    "            foreach (subs[i]) subs[i].notify(item);",
+                    "        end",
+                    "    endtask"]
+        return out
+
+    def _fork(self) -> List[str]:
+        """run()'s start of the delivery loops."""
+        if not self.notifs:
+            return []
+        return (["        fork"] + [f"            {n}_deliver();" for n in self.notifs]
+                + ["        join_none"])
+
     def class_text(self) -> str:
         if self.flavor == "plain":
             return self._plain_text()
         imps = [self.api(n) for n, e in self.eps.items() if e.kind == "export"]
-        if "run" in self.blocks:
+        if "run" in self.blocks or self.notifs:
             imps.append("fw_run_if")
         head = f"class {self.name} extends fw_component"
         if imps:
@@ -230,9 +314,14 @@ class XtorBridgeEmitter(ProcEmitter):
         lines += [f'        {n} = fw_{e.kind} #({self.api(n)})::create("{n}", this);'
                   for n, e in self.eps.items()]
         lines.append("    endfunction")
+        lines += self._notify_text()
         for b in self.comp.task_blocks:
             lines.append("")
-            lines += self.task(b)
+            lines += self.task(b, self._fork() if b.name == "run" else None)
+        if self.notifs and "run" not in self.blocks:
+            lines += ["",
+                      "    // Delivers the notify crossings' items.",
+                      "    virtual task run();"] + self._fork() + ["    endtask"]
         lines += ["endclass", ""]
         return "\n".join(lines)
 
@@ -254,6 +343,7 @@ class XtorBridgeEmitter(ProcEmitter):
                   f"    function new(virtual {self.iface} u_if);",
                   "        vif = u_if;",
                   "    endfunction"]
+        lines += self._notify_text()
         for n in ports:
             lines += ["",
                       f"    // Gives port '{n}' its implementation; before run().",
@@ -269,7 +359,11 @@ class XtorBridgeEmitter(ProcEmitter):
         check = [f'        if ({n} == null) $fatal(1, "{self.name}: run() with port \'{n}\' '
                  f'unset (call set_{n}())");' for n in ports]
         if run is not None:
-            lines += self.task(run, check)
+            lines += self.task(run, check + self._fork())
+        elif self.notifs:
+            lines += ["    // Delivers the notify crossings' items; the API's calls drive the",
+                      "    // other crossings.",
+                      "    virtual task run();"] + check + self._fork() + ["    endtask"]
         else:
             lines += ["    // Nothing to run: the API's calls drive the crossings.",
                       "    virtual task run();"] + check + ["    endtask"]
@@ -355,6 +449,10 @@ class XtorBridgeEmitter(ProcEmitter):
         args = ", ".join(self.expr(a) for a in e.args)
         if n in self.xings:
             x = self.xings[n]
+            if x.direction == ir.SyncXingDir.NOTIFY:
+                raise NotImplementedError(
+                    f"crossing '{n}': '{m}' from task code (a notify crossing's "
+                    f"subscribers are the bridge's: {n}_subscribe)")
             want = "put" if x.direction == ir.SyncXingDir.TO_SYNC else "get"
             if m != want or not blocking:
                 raise NotImplementedError(

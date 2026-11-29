@@ -140,3 +140,30 @@ def test_refuses():
         value=ir.ExprUnary(op=ir.UnaryOp.Invert, operand=ir.ExprRefLocal(name="v")))])
     with pytest.raises(NotImplementedError, match="width"):
         XtorCocotbEmitter(core, "b", tm).module_text()
+
+
+@pytest.mark.parametrize("wait", ["event", "edge"])
+def test_notify(wait):
+    # fw-hdl sync-fn-crossing.md: seen_subscribe(fn); the bridge calls each
+    # subscriber with the item of each edge the core gives one at.
+    from test_xtor_bridge import _notify_ir
+    core, tm = _notify_ir()
+    t = XtorCocotbEmitter(core, "xt_bridge", tm, wait).module_text()
+    compile(t, "xt_bridge.py", "exec")
+    assert _lines(t, "def seen_subscribe(") == [
+        "def seen_subscribe(self, fn):",
+        "\"\"\"Calls fn(item) with each of seen's items, after the edge the",
+        "core gives it at.\"\"\"",
+        "self._seen_subs.append(fn)"], t
+    assert "seen_ready" not in t, t
+    if wait == "event":
+        assert "start_soon(self._seen_deliver())" in t, t
+        assert _lines(t, "async def _seen_deliver(") == [
+            "async def _seen_deliver(self):", "c = self._core", "while True:",
+            "await ReadOnly()", "if not c.seen_valid.value:",
+            "await RisingEdge(c.seen_valid)", "continue",
+            "item = int(c.seen_data.value)", "await RisingEdge(self._clock)",
+            "for fn in list(self._seen_subs):", "fn(item)"], t
+    else:
+        assert '"seen_valid": int(c.seen_valid.value)' in t, t
+        assert "for fn in list(self._seen_subs):" in t, t
