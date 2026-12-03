@@ -24,6 +24,13 @@ starts from it as the class code's automatic locals do. ``t op= v``
 ``ExprCast`` to a
 ``DataType`` is ``T'(v)`` (``N'(v)`` for a vector).
 
+The tables the blocks read (``proc_consts``) are ``localparam`` arrays and
+the package functions they call (``proc_funcs``) are ``function
+automatic`` in the module, ahead of the blocks, under their own names.
+A ``StmtFor`` over ``range(a, b, k)`` (zuspec-fe-sv's form of an SV
+``for``) is ``for (v = a; v < b; v += k)`` (``>`` for a negative ``k``),
+its loop variable declared as a local; the synthesis tool unrolls it.
+
 A field reference (``ExprRefField`` of ``self``) is the net of the field
 with that index in the component's ``fields``; ``ExprInReset`` is its
 reset net, inverted when active low. The writers are the ones the front
@@ -39,6 +46,10 @@ import zuspec.ir.core as ir
 from .sync_param import _BIN, _CMP, _IFEXP, _UN, _base, _decl
 
 
+# unary reductions (``&x``, ``|x``, ``^x``)
+_RED = {ir.UnaryOp.AndReduce: "&", ir.UnaryOp.OrReduce: "|", ir.UnaryOp.XorReduce: "^"}
+
+
 class ProcEmitter:
     """Writes the ``proc_blocks`` of one component."""
 
@@ -47,6 +58,7 @@ class ProcEmitter:
         self.fields = comp.fields
         self.local = {}     # state field -> its block-local copy
         self.vars = {}      # block local -> its name in the always block
+        self.funcs = set()  # the proc_funcs, by name
         # ``decl(dt, name)``: a declaration; ``type_name(dt)``: a named
         # type's SV name (the module's types package)
         self.decl = decl or _decl
@@ -79,6 +91,16 @@ class ProcEmitter:
 
     def lines(self, ind: str = "  ") -> List[str]:
         out: List[str] = []
+        for c in getattr(self.comp, "proc_consts", None) or []:
+            vals = ", ".join(str(v) for v in c.values)
+            out.append(f"{ind}localparam {self.decl(c.datatype, c.name)} "
+                       f"[{c.left}:{c.right}] = '{{{vals}}};")
+        if getattr(self.comp, "proc_consts", None):
+            out.append("")
+        self.funcs = {f.name for f in getattr(self.comp, "proc_funcs", None) or []}
+        for f in getattr(self.comp, "proc_funcs", None) or []:
+            out.extend(self.function(f, ind))
+            out.append("")
         for b in self.comp.proc_blocks:
             out.extend(self.block(b, ind))
             out.append("")
@@ -133,6 +155,21 @@ class ProcEmitter:
         out.append(f"{ind}end")
         return out
 
+    def function(self, f: ir.Function, ind: str) -> List[str]:
+        """A package function as ``function automatic``: its arguments
+        inputs, its locals declared at the top, blocking assignments."""
+        args = f.args.args if f.args is not None else []
+        ah = ", ".join(f"input {self.decl(a.datatype, a.arg)}" for a in args)
+        out = [f"{ind}function automatic {self.decl(f.returns, f.name)}({ah});"]
+        saved, self.local = self.local, {}
+        names = {a.arg for a in args}
+        out.extend(self._locals(ir.ProcBlock(name=f.name, kind=ir.ProcKind.COMB, body=f.body),
+                                ind + "  ", names))
+        out.extend(self.stmts(f.body, "=", ind + "  "))
+        out.append(f"{ind}endfunction")
+        self.local, self.vars = saved, {}
+        return out
+
     # -- statements ---------------------------------------------------------
 
     def stmts(self, body: list, op: str, p: str) -> List[str]:
@@ -168,10 +205,32 @@ class ProcEmitter:
                     out.append(f"{p}end else begin")
                     out.extend(self.stmts(s.orelse, op, p + "  "))
                 out.append(f"{p}end")
+            elif isinstance(s, ir.StmtFor):
+                out.extend(self._for(s, op, p))
+            elif isinstance(s, ir.StmtReturn):
+                out.append(f"{p}return {self.expr(s.value)};" if s.value is not None
+                           else f"{p}return;")
             elif isinstance(s, ir.StmtPass):
                 pass
             else:
                 raise ValueError(f"unsupported statement {type(s).__name__} in a process block")
+        return out
+
+    def _for(self, s: ir.StmtFor, op: str, p: str) -> List[str]:
+        it = s.iter
+        if not (isinstance(it, ir.ExprCall) and getattr(it.func, "name", "") == "range"
+                and len(it.args) == 3 and isinstance(it.args[2], ir.ExprConstant)
+                and isinstance(s.target, ir.ExprRefLocal)):
+            raise ValueError("unsupported for loop in a process block: only over "
+                             "range(a, b, k) with a constant k")
+        v = self.expr(s.target)
+        k = it.args[2].value
+        step = f"{v}++" if k == 1 else f"{v}--" if k == -1 else \
+            f"{v} += {k}" if k > 0 else f"{v} -= {-k}"
+        out = [f"{p}for ({v} = {self.expr(it.args[0])}; {v} {'<' if k > 0 else '>'} "
+               f"{self.expr(it.args[1], False)}; {step}) begin"]
+        out.extend(self.stmts(s.body, op, p + "  "))
+        out.append(f"{p}end")
         return out
 
     def target(self, t) -> str:
@@ -221,7 +280,9 @@ class ProcEmitter:
             if e.op == ir.UnaryOp.Not and isinstance(e.operand, ir.ExprInReset) \
                     and e.operand.active_low and e.operand.net:
                 return e.operand.net
-            return f"{_UN[e.op]}{self.expr(e.operand, False)}"
+            return f"{_UN.get(e.op) or _RED[e.op]}{self.expr(e.operand, False)}"
+        if isinstance(e, ir.ExprSigned):
+            return f"$signed({self.expr(e.value)})"
         if isinstance(e, _IFEXP):
             return f"{self.expr(e.test, False)} ? {self.expr(e.body, False)} : " \
                    f"{self.expr(e.orelse, False)}"
@@ -229,6 +290,19 @@ class ProcEmitter:
             return f"{self.expr(e.value, False)}[{self.expr(e.slice)}]"
         if isinstance(e, ir.ExprAttribute):
             return f"{self.expr(e.value, False)}.{e.attr}"
+        if isinstance(e, ir.ExprConcat):
+            return "{" + ", ".join(self.expr(v) for v in e.values) + "}"
+        if isinstance(e, ir.ExprReplicate):
+            return f"{{{e.count}{{{self.expr(e.value)}}}}}"
+        if isinstance(e, ir.ExprPartSelect):
+            v = self.expr(e.value, False)
+            if isinstance(e.base, ir.ExprConstant):
+                lo = e.base.value
+                return f"{v}[{lo + e.width - 1}:{lo}]" if e.width > 1 else f"{v}[{lo}]"
+            return f"{v}[{self.expr(e.base)} +: {e.width}]"
+        if isinstance(e, ir.ExprCall) and isinstance(e.func, ir.ExprRefLocal) \
+                and e.func.name in self.funcs:
+            return f"{e.func.name}({', '.join(self.expr(a) for a in e.args)})"
         if isinstance(e, ir.ExprCast):
             tt = e.target_type
             if isinstance(tt, ir.DataTypeInt) and tt.width_expr is None:

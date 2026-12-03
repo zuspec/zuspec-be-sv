@@ -99,10 +99,71 @@ def test_step_sync_active_high():
     assert "if (!rst) begin" in text
 
 
+def rev():
+    """A comb block ``o = rev(a)`` with package function ``rev`` (a loop
+    over table ``T``, a concatenation of part selects), as zuspec-fe-sv's
+    ProcMapper maps them (``proc_funcs``, ``proc_consts``)."""
+    def loc(n):
+        return ir.ExprRefLocal(name=n)
+    i32 = ir.DataTypeInt(bits=32, signed=True)
+    fn = ir.Function(
+        name="rev", returns=u(4),
+        args=ir.Arguments(args=[ir.Arg(arg="x", datatype=u(4))]),
+        body=[ir.StmtAnnAssign(target=loc("y"), annotation=ir.ExprRefUnresolved(name=""),
+                               ir_type=u(4)),
+              ir.StmtAnnAssign(target=loc("i"), annotation=ir.ExprRefUnresolved(name=""),
+                               ir_type=i32, value=ir.ExprConstant(value=0)),
+              ir.StmtFor(target=loc("i"), iter=ir.ExprCall(
+                  func=ir.ExprRefUnresolved(name="range"),
+                  args=[ir.ExprConstant(value=0), ir.ExprConstant(value=4),
+                        ir.ExprConstant(value=1)]),
+                  body=[ir.StmtAssign(
+                      targets=[ir.ExprSubscript(value=loc("y"), slice=loc("i"))],
+                      value=ir.ExprSubscript(value=loc("x"), slice=ir.ExprSubscript(
+                          value=ir.ExprRefParam(name="T"), slice=loc("i"))))]),
+              ir.StmtReturn(value=ir.ExprConcat(values=[
+                  ir.ExprPartSelect(value=loc("y"), base=ir.ExprConstant(value=0), width=2),
+                  ir.ExprPartSelect(value=loc("y"), base=ir.ExprConstant(value=2), width=2)]))])
+    y = ir.ProcBlock(name="comb", kind=ir.ProcKind.COMB, func="comb", body=[
+        ir.StmtAssign(targets=[f(1)], value=ir.ExprCall(func=loc("rev"), args=[f(0)]))])
+    c = ir.DataTypeComponent(name="rev", super=None,
+                             fields=[port("a", 4), port("o", 4, out=True)])
+    c.flat_structural = True
+    c.proc_blocks = [y]
+    c.proc_funcs = [fn]
+    c.proc_consts = [ir.ProcConst(name="T", datatype=u(2), left=0, right=3,
+                                  values=[3, 2, 1, 0])]
+    return c
+
+
+def test_proc_funcs():
+    """Tables as localparam arrays, package functions as function
+    automatic, a range() loop as a for loop."""
+    text = [ln.strip() for ln in proc_block_lines(rev())]
+    assert "localparam logic [1:0] T [0:3] = '{3, 2, 1, 0};" in text, text
+    assert "function automatic logic [3:0] rev(input logic [3:0] x);" in text, text
+    assert "for (i = 0; i < 4; i++) begin" in text, text
+    assert "y[i] = x[T[i]];" in text, text
+    assert "return {y[1:0], y[3:2]};" in text, text
+    assert "o = rev(a);" in text, text
+
+
 def test_comb():
     text = "\n".join(proc_block_lines(two()))
     assert "always_comb begin" in text
     assert "y = a & b;" in text
+
+
+def test_reduction_and_signed():
+    """The forms fw-hdl's run lowering writes (zuspec-synth passes/run_lower):
+    a unary reduction and ``$signed`` in a signed compare."""
+    c = two()
+    c.proc_blocks[0].body = [ir.StmtAssign(targets=[f(2)], value=ir.ExprBool(
+        op=ir.BoolOp.And, values=[
+            ir.ExprUnary(op=ir.UnaryOp.XorReduce, operand=f(0)),
+            ir.ExprBin(lhs=ir.ExprSigned(value=f(0)), op=ir.CmpOp.Lt,
+                       rhs=ir.ExprSigned(value=f(1)))]))]
+    assert "y = ^a && ($signed(a) < $signed(b));" in "\n".join(proc_block_lines(c))
 
 
 def test_step_aug_assign():
@@ -135,7 +196,8 @@ def test_task_block_rejected():
 
 
 @pytest.mark.skipif(shutil.which("verilator") is None, reason="verilator not on PATH")
-@pytest.mark.parametrize("make,top", [(cnt, "cnt"), (two, "two"), (gen, "gen")])
+@pytest.mark.parametrize("make,top", [(cnt, "cnt"), (two, "two"), (gen, "gen"),
+                                      (rev, "rev")])
 def test_verilator_lint(tmp_path, make, top):
     sv = tmp_path / f"{top}.sv"
     sv.write_text(StructuralEmitter(make()).module())
