@@ -177,8 +177,11 @@ class ProcEmitter:
         for s in body:
             if isinstance(s, ir.StmtAssign):
                 t = self.target(s.targets[0])
-                base = t.split("[")[0].split(".")[0]
-                o = "=" if base in self.local.values() or base in self.vars.values() else op
+                # A concatenation target {a, b.f} is local when all its parts are.
+                parts = t[1:-1].split(",") if t.startswith("{") else [t]
+                bases = {x.strip().split("[")[0].split(".")[0] for x in parts}
+                lv = set(self.local.values()) | set(self.vars.values())
+                o = "=" if bases <= lv else op
                 out.append(f"{p}{t} {o} {self.expr(s.value)};")
             elif isinstance(s, ir.StmtAugAssign):
                 # t op= v (t++ from zuspec-fe-sv): t = t op v
@@ -192,7 +195,9 @@ class ProcEmitter:
                     value=ir.ExprBin(lhs=s.target, op=bop, rhs=s.value))], op, p))
             elif isinstance(s, ir.StmtAnnAssign):
                 v = self.vars[s.target.name]
-                out.append(f"{p}{v} = {self.expr(s.value) if s.value is not None else chr(39) + '0'};")
+                # An unpacked-array local's default is '{default: '0}.
+                dflt = "'{default: '0}" if isinstance(s.ir_type, ir.DataTypeArray) else "'0"
+                out.append(f"{p}{v} = {self.expr(s.value) if s.value is not None else dflt};")
             elif isinstance(s, ir.StmtIf):
                 out.append(f"{p}if ({self.expr(s.test)}) begin")
                 out.extend(self.stmts(s.body, op, p + "  "))

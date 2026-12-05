@@ -83,6 +83,27 @@ def test_step_state():
     assert lines[-3:] == ["n <= n_v;", "end", ""]
 
 
+def test_step_concat_target():
+    """A concatenation of state is written blocking, like its parts; one that
+    takes in a port is written non-blocking."""
+    step = ir.ProcBlock(
+        name="step", kind=ir.ProcKind.STEP, func="step",
+        clock=ir.DomainRef(kind="fw_clock_kind", target=[]), clock_net="clk",
+        body=[ir.StmtAssign(targets=[ir.ExprConcat(values=[f(2), f(3)])],
+                            value=ir.ExprConstant(value=5, width=4)),
+              ir.StmtAssign(targets=[ir.ExprConcat(values=[f(1), f(2)])],
+                            value=ir.ExprConstant(value=1, width=3))],
+        writes=[["rst_n"], ["n"], ["m"]], state=["n", "m"])
+    c = ir.DataTypeComponent(name="cat", super=None, fields=[
+        port("clk"), port("rst_n", out=True), ir.Field(name="n", datatype=u(2)),
+        ir.Field(name="m", datatype=u(2))])
+    c.flat_structural = True
+    c.proc_blocks = [step]
+    lines = [ln.strip() for ln in proc_block_lines(c)]
+    assert "{n_v, m_v} = 4'd5;" in lines
+    assert "{rst_n, n_v} <= 3'd1;" in lines
+
+
 def test_step_async_active_low():
     text = "\n".join(proc_block_lines(cnt()))
     assert "always_ff @(posedge clk or negedge rst_n) begin" in text
