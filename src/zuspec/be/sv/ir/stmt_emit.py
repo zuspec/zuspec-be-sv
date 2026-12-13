@@ -119,6 +119,7 @@ class SVStmtEmitter:
 
     def _emit_SVStmtFork(self, st, indent) -> List[str]:
         lines = [f"{indent}fork"]
+        lines.extend(self.emit_stmts(st.decls, indent + "  "))
         for branch in st.branches:
             lines.append(f"{indent}  begin")
             lines.extend(self.emit_stmts(branch, indent + "    "))
