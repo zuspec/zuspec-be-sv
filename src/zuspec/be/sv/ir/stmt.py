@@ -120,6 +120,11 @@ class SVStmtFork(SVStmt):
     run in its own process (plan task C6)."""
     branches: List[List[SVStmt]] = dc.field(default_factory=list)
     join: str = dc.field(default="join")  # "join" | "join_any" | "join_none"
+    #: Declarations in the fork's own scope, before the branches
+    #: (``fork automatic int i = k; begin ... end join_none``). They are
+    #: initialized when the fork starts, so a loop index copied here is the
+    #: value of that iteration, not of a later one.
+    decls: List[SVStmt] = dc.field(default_factory=list)
 
 
 @dc.dataclass
