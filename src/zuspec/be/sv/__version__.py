@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #****************************************************************************
-BASE="0.3.0"
+BASE="0.3.1"
 SUFFIX=""
 VERSION="%s%s" % (BASE, SUFFIX)
 version=VERSION
